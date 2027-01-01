@@ -13,21 +13,41 @@ import logging
 import os
 import sys
 import webbrowser
+from contextlib import closing
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from accounts import (  # noqa: E402
+    SESSION_SECONDS,
+    Accounts,
+    SignInFailed,
+    TooManyAttempts,
+)
 from engine import PROJECT_ROOT, Busy, Engine  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import Depends, FastAPI, Request, Response  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.trustedhost import TrustedHostMiddleware  # noqa: E402
-from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
+from fastapi.responses import (  # noqa: E402
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, StrictBool, StringConstraints  # noqa: E402
 
 MAX_QUESTION = 4000  # characters
+COOKIE = "scm_session"
+PAGE = Path(__file__).parent / "frontend" / "dist"  # made by "npm run build"
+NOT_BUILT = (
+    "The page has not been built yet. In webapp/frontend, run: npm ci && npm run build"
+)
+
+
+class SignedOut(Exception):
+    pass
 
 
 # What the page may send. FastAPI checks each request against these before our code runs.
@@ -44,6 +64,15 @@ class Decision(BaseModel):
     order_id: str
     approved: StrictBool  # a real true or false: the word "true" must not approve
     comment: Annotated[str, StringConstraints(max_length=500)] = ""
+
+
+class Credentials(BaseModel):
+    email: Annotated[str, StringConstraints(max_length=254)]
+    password: Annotated[str, StringConstraints(max_length=1000)]
+
+
+class Registration(Credentials):
+    name: Annotated[str, StringConstraints(max_length=200)]
 
 
 SAME_SITE = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'"
@@ -92,7 +121,7 @@ class OnlyOurPage:
         await self.app(scope, receive, send_with_headers)
 
 
-def build_app(engine, hosts=("127.0.0.1", "localhost")):
+def build_app(engine, accounts, hosts=("127.0.0.1", "localhost")):
     app = FastAPI(title="Supply chain team", redoc_url=None)
     app.add_middleware(OnlyOurPage)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
@@ -108,55 +137,111 @@ def build_app(engine, hosts=("127.0.0.1", "localhost")):
 
     app.add_exception_handler(Busy, reply_with(409))
     app.add_exception_handler(ValueError, reply_with(400))
+    app.add_exception_handler(
+        SignedOut, reply_with(401, lambda error: "Sign in to continue.")
+    )
+    app.add_exception_handler(
+        SignInFailed, reply_with(401, lambda error: "Wrong email or password.")
+    )
+    app.add_exception_handler(TooManyAttempts, reply_with(429))
     app.add_exception_handler(KeyError, reply_with(404, lambda error: "Not found"))
     app.add_exception_handler(RequestValidationError, reply_with(400, what_is_wrong))
+
+    # ── Accounts ─────────────────────────────────────────────────────────────
+
+    def signed_in(request: Request):
+        """Who is asking. Every address below that takes a User needs a session."""
+        user = accounts.user(request.cookies.get(COOKIE))
+        if user is None:
+            raise SignedOut
+        return user["id"]
+
+    User = Annotated[str, Depends(signed_in)]
+
+    def welcome(request, response, user):
+        # A fresh token each time, and the browser's previous one stops working.
+        accounts.end_session(request.cookies.get(COOKIE))
+        response.set_cookie(
+            COOKIE,
+            accounts.start_session(user["id"]),
+            max_age=SESSION_SECONDS,
+            httponly=True,  # scripts in the page can't read it
+            samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        return {"user": user}
+
+    @app.get("/api/session")
+    def who_am_i(request: Request):
+        """The signed-in user, or null."""
+        return {"user": accounts.user(request.cookies.get(COOKIE))}
+
+    @app.post("/api/register")
+    def register(new: Registration, request: Request, response: Response):
+        """Create an account and sign in to it."""
+        user = accounts.register(new.name, new.email, new.password)
+        return welcome(request, response, user)
+
+    @app.post("/api/session")
+    def sign_in(given: Credentials, request: Request, response: Response):
+        address = request.client.host if request.client else ""
+        user = accounts.sign_in(given.email, given.password, address)
+        return welcome(request, response, user)
+
+    @app.delete("/api/session")
+    def sign_out(request: Request, response: Response):
+        accounts.end_session(request.cookies.get(COOKIE))
+        response.delete_cookie(COOKIE)
+        return {}
 
     # ── Chats ────────────────────────────────────────────────────────────────
     # These are plain functions, not async, so FastAPI runs each in its own thread
     # and a slow one doesn't hold up the rest.
 
     @app.get("/api/chats")
-    def list_chats():
-        return {"chats": engine.chats()}
+    def list_chats(user: User):
+        return {"chats": engine.chats(user)}
 
     @app.post("/api/chats")
-    def start_chat(question: Question):
+    def start_chat(user: User, question: Question):
         """Start a new chat with its first question."""
-        return {"id": engine.send(question.text)}
+        return {"id": engine.send(user, question.text)}
 
     @app.get("/api/chats/{chat_id}")
-    def read_chat(chat_id: str):
-        return engine.chat(chat_id)
+    def read_chat(user: User, chat_id: str):
+        return engine.chat(user, chat_id)
 
     @app.delete("/api/chats/{chat_id}")
-    def delete_chat(chat_id: str):
-        engine.delete(chat_id)
+    def delete_chat(user: User, chat_id: str):
+        engine.delete(user, chat_id)
         return {}
 
     @app.post("/api/chats/{chat_id}/messages")
-    def ask_question(chat_id: str, question: Question):
-        return {"id": engine.send(question.text, chat_id)}
+    def ask_question(user: User, chat_id: str, question: Question):
+        return {"id": engine.send(user, question.text, chat_id)}
 
     @app.post("/api/chats/{chat_id}/decision")
-    def decide(chat_id: str, decision: Decision):
+    def decide(user: User, chat_id: str, decision: Decision):
         """Approve or reject the escalation that is waiting."""
-        engine.decide(chat_id, decision.order_id, decision.approved, decision.comment)
+        engine.decide(
+            user, chat_id, decision.order_id, decision.approved, decision.comment
+        )
         return {}
 
     @app.post("/api/chats/{chat_id}/resume")
-    def resume(chat_id: str):
+    def resume(user: User, chat_id: str):
         """Continue a question that failed partway."""
-        engine.resume(chat_id)
+        engine.resume(user, chat_id)
         return {}
 
     @app.get("/api/chats/{chat_id}/context")
-    def read_context(chat_id: str):
-        return {"text": engine.context_report(chat_id)}
+    def read_context(user: User, chat_id: str):
+        return {"text": engine.context_report(user, chat_id)}
 
     @app.get("/api/chats/{chat_id}/events")
-    async def follow_progress(chat_id: str):
+    async def follow_progress(user: User, chat_id: str):
         """Live progress. Sends each step as it happens, then "done"."""
-        run = engine.runs.get(chat_id)
+        run = engine.run(user, chat_id)
 
         async def stream():
             sent = 0
@@ -175,21 +260,28 @@ def build_app(engine, hosts=("127.0.0.1", "localhost")):
     # ── Memory and escalations ───────────────────────────────────────────────
 
     @app.get("/api/memory")
-    def read_memory():
-        facts = engine.memory.facts()
+    def read_memory(user: User):
+        facts = engine.memory(user).facts()
         return {"facts": [{"id": key, "text": text} for key, text in facts.items()]}
 
     @app.delete("/api/memory/{fact_id}")
-    def forget(fact_id: str):
-        return engine.memory.forget(fact_id)
+    def forget(user: User, fact_id: str):
+        return engine.memory(user).forget(fact_id)
 
     @app.get("/api/escalations")
-    def list_escalations():
+    def list_escalations(user: User):
+        """One list for everyone: these are the company's records, not a person's."""
         return {"tickets": engine.tools.escalations()}
 
     # The page itself. Last, because "/" would otherwise catch everything above.
-    page = StaticFiles(directory=Path(__file__).parent / "static", html=True)
-    app.mount("/", page)
+    if PAGE.exists():
+        app.mount("/", StaticFiles(directory=PAGE, html=True))
+    else:
+
+        @app.get("/", include_in_schema=False)
+        def not_built():
+            return PlainTextResponse(NOT_BUILT, 503)
+
     return app
 
 
@@ -200,7 +292,7 @@ def main():
     parser.add_argument(
         "--host",
         default="127.0.0.1",
-        help="leave this alone outside Docker: there is no login",
+        help="leave this alone outside Docker: passwords would travel unencrypted",
     )
     parser.add_argument(
         "--memory-dir", type=Path, default=PROJECT_ROOT / "data" / "agent_memory"
@@ -225,7 +317,10 @@ def main():
     folder = args.memory_dir.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     small = os.getenv("GROQ_SPECIALIST_MODEL") or "openai/gpt-oss-20b"
+    if not PAGE.exists():
+        print(NOT_BUILT)
     with (
+        closing(Accounts(folder / "users.db")) as accounts,
         SqliteSaver.from_conn_string(str(folder / "web_chats.db")) as checkpointer,
         SqliteStore.from_conn_string(str(folder / "facts.db")) as store,
     ):
@@ -248,7 +343,10 @@ def main():
 
         # By default, only this computer can connect.
         config = uvicorn.Config(
-            build_app(engine), host=args.host, port=args.port, log_level="error"
+            build_app(engine, accounts),
+            host=args.host,
+            port=args.port,
+            log_level="error",
         )
         Server(config).run()
 

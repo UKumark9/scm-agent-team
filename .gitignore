@@ -11,6 +11,9 @@ ENV/
 dist/
 build/
 
+# JavaScript
+node_modules/
+
 # API Keys & Secrets - NEVER COMMIT!
 .env
 *.env
