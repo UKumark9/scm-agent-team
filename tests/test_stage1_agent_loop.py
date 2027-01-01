@@ -1,10 +1,9 @@
-"""Stage 1 agent loop, its tools, and the customer KPI fix. No API key needed."""
+"""Stage 1 agent loop and its tools. No API key needed."""
 
 import json
 import sys
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,8 +11,6 @@ sys.path.insert(0, str(ROOT / "labs" / "stage1_agent_loop"))
 
 from agent import run_agent, scripted_llm  # noqa: E402
 from tools import SupplyChainTools  # noqa: E402
-
-from scm_chatbot.tools.analytics import SCMAnalytics  # noqa: E402
 
 needs_data = pytest.mark.skipif(
     not (ROOT / "data/train/df_Orders.csv").exists(), reason="dataset not downloaded"
@@ -116,30 +113,3 @@ def test_demo_chains_two_tool_calls(tools):
     result = run(scripted_llm(), tools.run_tool)
     assert result["steps"] == 3
     assert "AL" in result["answer"] and "21.41%" in result["answer"]
-
-
-def test_repeat_customers_are_counted_by_person():
-    class Data:
-        # Ana ordered twice: two customer_ids, one customer_unique_id.
-        customers = pd.DataFrame(
-            {
-                "customer_id": ["c1", "c2", "c3"],
-                "customer_unique_id": ["ana", "ana", "bo"],
-            }
-        )
-        orders = pd.DataFrame(
-            {
-                "order_id": ["o1", "o2", "o3"],
-                "customer_id": ["c1", "c2", "c3"],
-                "customer_state": ["SP", "SP", "AL"],
-            }
-        )
-        payments = pd.DataFrame(
-            {"order_id": ["o1", "o2", "o3"], "payment_value": [10.0, 20.0, 5.0]}
-        )
-        products = order_items = None
-
-    result = SCMAnalytics(Data()).analyze_customer_behavior()
-    assert result["total_customers"] == result["active_customers"] == 2
-    assert result["repeat_customer_rate"] == 50.0
-    assert result["top_spending_customers"]["ana"] == 30.0

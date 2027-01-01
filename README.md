@@ -17,25 +17,28 @@ you --> supervisor --tasks--> delivery | sales | forecast | policy   (in paralle
 - **It remembers.** Chats survive a restart. You can see and delete what it knows about you.
 
 ## Run it
-You need Python 3.14 and a free [Groq API key](https://console.groq.com/). In PowerShell:
+You need Python 3.14, [Node.js](https://nodejs.org/) 26 and a free [Groq API key](https://console.groq.com/). In PowerShell:
 
 ```powershell
 python -m venv venv
 venv\Scripts\python -m pip install -r requirements.txt -c constraints.txt
 powershell -ExecutionPolicy Bypass -File scripts\fetch_data.ps1
 copy .env.example .env      # then put your key in .env
+npm --prefix webapp\frontend ci
+npm --prefix webapp\frontend run build
 venv\Scripts\python webapp\server.py
 ```
 
-Your browser opens http://127.0.0.1:8000.
+Your browser opens http://127.0.0.1:8000. Create an account there to start.
 
-With Docker, after the download and `.env` steps: `docker compose up --build`
+With Docker, after the download and `.env` steps: `docker compose up --build`. It needs no
+Node.js.
 
 ## What's inside
 
 | Folder | Contents |
 |---|---|
-| [webapp/](webapp/README.md) | The web app: FastAPI and a plain JavaScript page |
+| [webapp/](webapp/README.md) | The web app: accounts, FastAPI and a React page |
 | [labs/](labs/) | The agents, built up in five stages. Each has a `NOTES.md` with exercises |
 | `src/scm_chatbot/` | Data loading and forecasting |
 | [data/](data/README.md) | Where the data comes from, its licence, and reference figures |
@@ -56,10 +59,12 @@ The web app runs the Stage 4 team.
 venv\Scripts\python -m pip install -r requirements-dev.txt -c constraints.txt
 venv\Scripts\python -m pytest
 venv\Scripts\python -m ruff check .
+npm --prefix webapp\frontend test
 ```
 
 ## Limits
-- For one person on one computer. There is no login.
+- For one computer. People who share it can each have an account, but without HTTPS the
+  app should not be opened to a network.
 - Answers can be wrong. The checks catch invented figures, not every mistake in reasoning.
 - Revenue forecasts are refused, because the engine is too inaccurate for them.
 - The policies in `data/sample_docs/` are invented for this demo.

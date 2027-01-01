@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -19,11 +20,15 @@ from fastapi.testclient import TestClient  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "webapp"))
 
+import accounts as accounts_module  # noqa: E402
+from accounts import Accounts  # noqa: E402
 from engine import Engine  # noqa: E402
 from server import build_app  # noqa: E402
 
 call_ids = itertools.count()
 OURS = {"X-Requested-With": "scm-chat"}
+ANA = {"name": "Ana", "email": "ana@example.com", "password": "correct horse"}
+BEN = {"name": "Ben", "email": "ben@example.com", "password": "battery staple"}
 
 
 def say(text):
@@ -71,19 +76,27 @@ class FakeTools:
 
 
 @pytest.fixture
-def start(tmp_path):
-    """start(**llms) gives a browser-like client. Call it again to restart the app."""
+def start(tmp_path, monkeypatch):
+    """
+    start(**llms) gives a browser-like client, signed in as Ana. Call it again to restart
+    the app.
+    """
+    monkeypatch.setitem(accounts_module.COST, "n", 2)  # real hashing is slow on purpose
     opened = []
 
     def start(tools=None, **llms):
         saver = SqliteSaver.from_conn_string(str(tmp_path / "chats.db"))
         store = SqliteStore.from_conn_string(str(tmp_path / "facts.db"))
-        opened.extend([saver, store])
+        accounts = closing(Accounts(tmp_path / "users.db"))
+        opened.extend([saver, store, accounts])
         checkpointer, facts = saver.__enter__(), store.__enter__()
         facts.setup()
         engine = Engine(llms, tools or FakeTools(), None, checkpointer, facts)
-        app = build_app(engine, ["testserver"])
-        return TestClient(app, headers=OURS)
+        app = build_app(engine, accounts.__enter__(), ["testserver"])
+        client = TestClient(app, headers=OURS)
+        if client.post("/api/register", json=ANA).status_code != 200:
+            assert client.post("/api/session", json=ANA).status_code == 200
+        return client
 
     yield start
     for manager in opened:
@@ -249,3 +262,125 @@ def test_memory_can_be_seen_and_forgotten(start):
     assert "TOTAL" in client.get(f"/api/chats/{chat_id}/context").json()["text"]
     assert client.delete(f"/api/memory/{fact['id']}").status_code == 200
     assert client.get("/api/memory").json() == {"facts": []}
+
+
+# ── Accounts ─────────────────────────────────────────────────────────────────
+
+
+def visitor(client, **person):
+    """Another browser using the same server, registered if a person is given."""
+    other = TestClient(client.app, headers=OURS)
+    if person:
+        assert other.post("/api/register", json=person).status_code == 200
+    return other
+
+
+def test_everything_needs_a_session(start):
+    client = visitor(start())
+    assert client.get("/api/session").json() == {"user": None}
+    open_to_all = {"/api/session", "/api/register"}
+    checked = 0
+    for path, methods in client.get("/openapi.json").json()["paths"].items():
+        for method in methods if path not in open_to_all else ():
+            assert client.request(method, path).status_code == 401, (method, path)
+            checked += 1
+    assert checked >= 11
+
+
+def test_register_sign_out_and_sign_in(start):
+    client = start()
+    user = client.get("/api/session").json()["user"]
+    assert (user["name"], user["email"]) == ("Ana", "ana@example.com")
+    token = client.cookies["scm_session"]
+    client.delete("/api/session")
+    assert client.get("/api/chats").status_code == 401
+    # The token is dead on the server too, not just gone from the browser.
+    client.cookies.set("scm_session", token)
+    assert client.get("/api/chats").status_code == 401
+
+    wrong = {"email": ANA["email"], "password": "wrong password"}
+    unknown = {"email": "nobody@example.com", "password": "wrong password"}
+    replies = [client.post("/api/session", json=body) for body in (wrong, unknown)]
+    assert [r.status_code for r in replies] == [401, 401]
+    assert replies[0].json() == replies[1].json()  # doesn't reveal who has an account
+    right = {"email": " ANA@example.com ", "password": ANA["password"]}
+    reply = client.post("/api/session", json=right)
+    assert reply.json()["user"] == user
+    cookie = reply.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=lax" in cookie
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"email": "ana@example.com"},
+        {"email": "ANA@Example.com"},
+        {"email": "not an email"},
+        {"name": "  "},
+        {"password": "short"},
+        {"password": "x" * 129},
+        {"password": BEN["email"]},
+    ],
+)
+def test_bad_registrations_are_refused(start, change):
+    client = visitor(start())
+    reply = client.post("/api/register", json={**BEN, **change})
+    assert reply.status_code == 400 and isinstance(reply.json()["error"], str)
+    assert client.get("/api/session").json() == {"user": None}
+
+
+def test_users_cannot_reach_each_others_chats_or_memory(start):
+    ana = start(
+        supervisor=play(
+            use("remember", fact="Manages SP"),
+            say("Noted."),
+            use("remember", fact="Manages RJ"),
+            say("Noted."),
+        )
+    )
+    ben = visitor(ana, **BEN)
+    chat_id = begin(ana, "I manage SP")
+    finished(ana, chat_id)
+    (fact,) = ana.get("/api/memory").json()["facts"]
+
+    url = f"/api/chats/{chat_id}"
+    decision = {"order_id": "o1", "approved": True}
+    attempts = [
+        ben.get(url),
+        ben.get(f"{url}/context"),
+        ben.get(f"{url}/events"),
+        ben.post(f"{url}/messages", json={"text": "Hi"}),
+        ben.post(f"{url}/decision", json=decision),
+        ben.post(f"{url}/resume", json={}),
+        ben.delete(url),
+    ]
+    assert [reply.status_code for reply in attempts] == [404] * 7
+    assert ben.get("/api/chats").json() == {"chats": []}
+    assert ben.get("/api/memory").json() == {"facts": []}
+    assert ben.delete(f"/api/memory/{fact['id']}").status_code == 400
+
+    # The team remembers each fact for whoever asked the question.
+    finished(ben, begin(ben, "I manage RJ"))
+    assert [f["text"] for f in ben.get("/api/memory").json()["facts"]] == ["Manages RJ"]
+    assert ana.get("/api/memory").json()["facts"] == [fact]
+
+
+def test_guessing_passwords_is_limited(start):
+    client = visitor(start(), **BEN)
+    guess = {"email": ANA["email"], "password": "wrong password"}
+    codes = [client.post("/api/session", json=guess).status_code for _ in range(6)]
+    assert codes == [401] * 5 + [429]
+    assert client.post("/api/session", json=ANA).status_code == 429  # even if right
+    assert client.post("/api/session", json=BEN).status_code == 200  # others can
+
+
+def test_sessions_expire_and_secrets_are_not_stored(start, tmp_path, monkeypatch):
+    client = start()
+    saved = b"".join(path.read_bytes() for path in tmp_path.glob("users.db*"))
+    assert ANA["email"].encode() in saved
+    assert ANA["password"].encode() not in saved
+    assert client.cookies["scm_session"].encode() not in saved
+
+    later = time.time() + accounts_module.SESSION_SECONDS + 1
+    monkeypatch.setattr(accounts_module.time, "time", lambda: later)
+    assert client.get("/api/chats").status_code == 401

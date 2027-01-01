@@ -5,11 +5,6 @@ Single Responsibility: turn the raw Olist CSVs into clean, analytics-ready
 DataFrames (date parsing, delay calculation, customer-state merge). This
 module knows nothing about agents, LLMs, RAG, or the UI - callers just get
 back a populated SCMDataset or a load() failure.
-
-SCMDataset also serves as the "data wrapper" that SCMAnalytics and
-AgentOrchestrator expect (orders/customers/products/order_items/payments +
-get_summary_statistics()) - previously that wrapper was a small class
-redefined identically in two places in main.py; now there is one definition.
 """
 
 import logging
@@ -115,18 +110,16 @@ class SCMDataset:
             )
             self.orders["delay_days"] = 0
             self.orders["is_delayed"] = False
-            self.orders["is_on_time"] = True
 
         if "purchase" in date_col_map:
             purchase_col = date_col_map["purchase"]
             self.orders["order_month"] = self.orders[purchase_col].dt.to_period("M")
-            self.orders["order_year"] = self.orders[purchase_col].dt.year
 
             if purchase_col != "order_purchase_timestamp":
                 self.orders["order_purchase_timestamp"] = self.orders[purchase_col]
 
     def _calculate_delays(self, date_col_map: dict):
-        """Compute delay_days / is_delayed / is_on_time from the delivered & estimated columns."""
+        """Compute delay_days and is_delayed from the delivered & estimated columns."""
         logger.info("Calculating delivery metrics...")
 
         delivered_col = date_col_map["delivered_customer"]
@@ -141,20 +134,15 @@ class SCMDataset:
             delivered_orders[delivered_col] - delivered_orders[estimated_col]
         ).dt.days
         delivered_orders["is_delayed"] = delivered_orders["delay_days"] > 0
-        delivered_orders["is_on_time"] = delivered_orders["delay_days"] <= 0
 
         self.orders["delay_days"] = 0
         self.orders["is_delayed"] = False
-        self.orders["is_on_time"] = False
 
         self.orders.loc[delivered_mask, "delay_days"] = delivered_orders[
             "delay_days"
         ].values
         self.orders.loc[delivered_mask, "is_delayed"] = delivered_orders[
             "is_delayed"
-        ].values
-        self.orders.loc[delivered_mask, "is_on_time"] = delivered_orders[
-            "is_on_time"
         ].values
 
         total_delivered = delivered_orders.shape[0]
@@ -197,20 +185,3 @@ class SCMDataset:
             customer_info, on="customer_id", how="left", suffixes=("", "_merged")
         )
         logger.info("✅ Merged customer state information")
-
-    def get_summary_statistics(self) -> dict:
-        """
-        Summary-stats view consumed by SCMAnalytics / AgentOrchestrator.
-        This is what the old inline `DataWrapper` classes existed only to provide.
-        """
-        return {
-            "total_orders": len(self.orders),
-            "total_customers": self.customers["customer_unique_id"].nunique(),
-            "total_products": len(self.products),
-            "total_order_items": len(self.order_items),
-            "total_payments": len(self.payments),
-            "date_range": {
-                "start": str(self.orders["order_purchase_timestamp"].min()),
-                "end": str(self.orders["order_purchase_timestamp"].max()),
-            },
-        }
