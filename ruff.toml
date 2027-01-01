@@ -1,0 +1,5 @@
+[lint]
+select = ["E", "F", "B"]
+# E402: the labs add folders to the import path before importing from them.
+# E501: the formatter handles line length. What it leaves long is prompt text.
+ignore = ["E402", "E501"]

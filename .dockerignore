@@ -1,0 +1,10 @@
+.git
+.github
+.env
+venv
+**/__pycache__
+tests
+# Your chats, and data that docker-compose.yml shares with the container instead
+data/agent_memory
+data/raw
+data/train

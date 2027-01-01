@@ -1,0 +1,24 @@
+# What the project uses. constraints.txt records the exact versions it was tested with:
+#   pip install -r requirements.txt -c constraints.txt
+
+# Data and forecasting
+pandas
+scikit-learn
+statsmodels
+matplotlib
+
+# LLM and agents
+groq>=0.30.0,<1
+python-dotenv
+langgraph>=1.0,<2
+langgraph-checkpoint-sqlite>=3.0,<4
+
+# Stage 5. Both protocols changed a lot between major versions, so stay on these.
+mcp>=2.4,<3
+openai-agents>=0.30,<0.31
+a2a-sdk>=1.4,<2
+
+# Web app
+fastapi
+uvicorn
+httpx
