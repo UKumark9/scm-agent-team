@@ -8,7 +8,7 @@ From the project folder:
 ```powershell
 # One-time setup
 python -m venv venv
-venv\Scripts\python -m pip install pandas groq python-dotenv pytest scikit-learn
+venv\Scripts\python -m pip install pandas groq python-dotenv pytest
 
 # No API key needed: scripted decisions, real tools and figures
 venv\Scripts\python labs\stage1_agent_loop\agent.py --demo
@@ -60,5 +60,5 @@ venv\Scripts\python -m pytest tests\test_stage1_agent_loop.py
 - Why are groups under 20 orders hidden from the LLM?
 
 ## A note on the late rate
-This lab divides by **delivered** orders (6.77%). `SCMAnalytics` in `src/` divides by **all**
-orders (6.57%). Both are valid, but they answer different questions.
+This lab divides by **delivered** orders (6.77%). Dividing by **all** orders would
+give 6.57%. Both are valid, but they answer different questions.

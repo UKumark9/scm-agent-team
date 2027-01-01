@@ -3,9 +3,7 @@
 
 # Data and forecasting
 pandas
-scikit-learn
 statsmodels
-matplotlib
 
 # LLM and agents
 groq>=0.30.0,<1

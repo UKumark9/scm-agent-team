@@ -134,9 +134,6 @@ class TeamTools(SupplyChainTools):
         if not 7 <= days <= 90:
             raise ValueError("days must be from 7 to 90")
 
-        import matplotlib
-
-        matplotlib.use("Agg")
         warnings.filterwarnings("ignore", category=FutureWarning)
         from scm_chatbot.tools.forecasting_engine import ForecastingEngine
 
@@ -145,7 +142,6 @@ class TeamTools(SupplyChainTools):
                 self.data.orders,
                 self.data.order_items,
                 self.data.payments,
-                self.data.products,
             )
             run = {
                 "orders": engine.forecast_sarima,
